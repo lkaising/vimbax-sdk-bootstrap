@@ -1,0 +1,17 @@
+# Editor and IDE files
+*.swp
+*.swo
+*~
+\#*\#
+.#*
+.vscode/
+.idea/
+
+# Patch and merge leftovers
+*.orig
+*.rej
+*.bak
+
+# OS cruft
+.DS_Store
+Thumbs.db

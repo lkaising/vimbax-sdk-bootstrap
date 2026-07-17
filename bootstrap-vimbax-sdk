@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+# bootstrap-vimbax-sdk — register/unregister the Vimba X SDK's GenTL path.
+#
+# Commands:  install (default) | uninstall | status | verify
+# The whole system footprint is two root-owned files:
+#   /etc/profile.d/VimbaX_GenTL_Path_64bit.sh   (exports GENICAM_GENTL64_PATH)
+#   /etc/udev/rules.d/99-AVTUSBTL.rules          (USB permissions, vendor 1ab2)
+# Read-only paths (--help, status, any --dry-run) never invoke sudo, never
+# create files, never touch anything. Sudo is requested only at the moment
+# install/uninstall actually writes or removes the files above.
+
+set -Eeuo pipefail
+
+# Locate the project directory, resolving the ~/.local/bin symlink if used.
+resolve_project_dir() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [[ -L $src ]]; do
+    dir=$(cd -P -- "$(dirname -- "$src")" && pwd)
+    src=$(readlink -- "$src")
+    [[ $src != /* ]] && src="${dir}/${src}"
+  done
+  cd -P -- "$(dirname -- "$src")" && pwd
+}
+PROJECT_DIR=$(resolve_project_dir)
+readonly PROJECT_DIR
+
+readonly PROFILE_FILE="/etc/profile.d/VimbaX_GenTL_Path_64bit.sh"
+readonly UDEV_FILE="/etc/udev/rules.d/99-AVTUSBTL.rules"
+readonly UDEV_CONTENT='SUBSYSTEM=="usb", ACTION=="add", ATTRS{idVendor}=="1ab2", ATTRS{idProduct}=="0001", MODE="0666"
+SUBSYSTEM=="usb", ACTION=="add", ATTRS{idVendor}=="1ab2", ATTRS{idProduct}=="ff01", MODE="0666"'
+
+# Logging helpers (colors only on a terminal).
+if [[ -t 1 ]]; then
+  readonly C_RED=$'\033[31m' C_YELLOW=$'\033[33m' C_GREEN=$'\033[32m' C_RESET=$'\033[0m'
+else
+  readonly C_RED="" C_YELLOW="" C_GREEN="" C_RESET=""
+fi
+log_info() { printf '[INFO] %s\n' "$*"; }
+log_warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+log_error() { printf '%s[ERROR]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+log_ok() { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+die() { log_error "$*"; exit 1; }
+
+# Yes/no prompt. Returns 0 only on an explicit yes. Never consults --yes.
+confirm_yes_no() {
+  local reply=""
+  [[ -t 0 ]] || die "Standard input is not a terminal; cannot ask for confirmation."
+  read -r -p "$1 [y/N] " reply
+  [[ $reply == y || $reply == Y || $reply == yes || $reply == YES ]]
+}
+
+# CLI parsing — always first: read-only paths are decided before anything
+# can request privileges or write a file.
+COMMAND=""
+OPT_YES=0
+OPT_DRY_RUN=0
+OPT_SDK_DIR=""
+SDK_DIR=""
+
+usage() {
+  cat <<EOF
+bootstrap-vimbax-sdk — register the Vimba X SDK's GenTL path system-wide
+
+Usage: bootstrap-vimbax-sdk [COMMAND] [FLAGS]
+
+Commands:
+  install    (default) Register the SDK by writing two system files:
+               ${PROFILE_FILE}
+               ${UDEV_FILE}
+             Validates the SDK layout and ELF architecture against this host
+             first and refuses on mismatch. Idempotent.
+  uninstall  Remove exactly those two files, nothing else.
+  status     Read-only report: registered path, udev rule, live environment
+             vs. registration, SDK dir sanity. Never uses sudo, exits 0.
+  verify     Run ListCameras_VmbC against the registered path and expect at
+             least one transport layer and one (simulator) camera.
+
+Flags:
+  --sdk-dir PATH   SDK root (default: \$HOME/workspace/upstream/vimbax-sdk).
+                   Env var VIMBAX_SDK_DIR is also accepted; the flag wins.
+  --dry-run        Print what would happen. Strictly read-only: no sudo,
+                   nothing created, nothing removed.
+  --yes, -y        Skip the install/uninstall confirmation prompt. Does NOT
+                   bypass the overwrite prompt when the profile script already
+                   holds a different (or unparsable) registration.
+  --help, -h       This help.
+
+The tool never edits ~/.bashrc or ~/.profile and never modifies the SDK
+directory. After install, log out and back in (no reboot needed), or for the
+current shell only:
+  export GENICAM_GENTL64_PATH=:<sdk>/cti
+EOF
+}
+
+parse_args() {
+  while (($# > 0)); do
+    case $1 in
+      install | uninstall | status | verify)
+        if [[ -n $COMMAND && $COMMAND != "$1" && $COMMAND != help ]]; then
+          die "Conflicting commands: '${COMMAND}' and '$1'."
+        fi
+        [[ $COMMAND == help ]] || COMMAND=$1
+        ;;
+      --yes | -y) OPT_YES=1 ;;
+      --dry-run) OPT_DRY_RUN=1 ;;
+      --sdk-dir)
+        [[ $# -ge 2 && -n $2 && $2 != -* ]] || die "--sdk-dir requires a non-empty path value."
+        shift
+        OPT_SDK_DIR=$1
+        ;;
+      --sdk-dir=*)
+        OPT_SDK_DIR=${1#--sdk-dir=}
+        [[ -n $OPT_SDK_DIR && $OPT_SDK_DIR != -* ]] || die "--sdk-dir requires a non-empty path value."
+        ;;
+      --help | -h | help) COMMAND="help" ;;
+      *) die "Unknown argument: '$1' (see --help)." ;;
+    esac
+    shift
+  done
+  COMMAND=${COMMAND:-install}
+  # Precedence: flag > VIMBAX_SDK_DIR env var > built-in default.
+  SDK_DIR=${OPT_SDK_DIR:-${VIMBAX_SDK_DIR:-${HOME}/workspace/upstream/vimbax-sdk}}
+  if [[ -d $SDK_DIR ]]; then
+    SDK_DIR=$(cd -P -- "$SDK_DIR" && pwd) # absolute, symlink-free
+  fi
+}
+
+# Inspection helpers — all read-only.
+profile_content() {
+  # shellcheck disable=SC2016  # $GENICAM_GENTL64_PATH must stay literal: it is
+  # expanded by /bin/sh at login, not here (identical to the vendor script).
+  printf '#!/bin/sh\n\n#Do not edit this file manually because it may be overwritten automatically.\nexport GENICAM_GENTL64_PATH=$GENICAM_GENTL64_PATH:"%s"\n' "${SDK_DIR}/cti"
+}
+
+# cti path registered by the installed profile script, or "" if none, not
+# readable, or unparsable. First export line wins; no pipeline (a sed|head
+# pipeline here died of SIGPIPE under pipefail on pathological files).
+registered_cti_path() {
+  local line
+  [[ -r $PROFILE_FILE ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^export\ GENICAM_GENTL64_PATH=.*:\"(.*)\" ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <"$PROFILE_FILE"
+}
+
+profile_matches() {
+  [[ -r $PROFILE_FILE ]] && diff -q <(profile_content) "$PROFILE_FILE" >/dev/null 2>&1
+}
+
+udev_rule_matches() {
+  [[ -f $UDEV_FILE ]] && diff -q <(printf '%s\n' "$UDEV_CONTENT") "$UDEV_FILE" >/dev/null 2>&1
+}
+
+# ELF machine of a file: prints x86-64 | aarch64 | not-an-ELF-file | em:<n>.
+# Parsed from the ELF header directly so we do not depend on file(1).
+elf_machine() {
+  local f=$1 magic endian b1 b2 machine
+  magic=$(od -An -tx1 -N4 -- "$f" 2>/dev/null | tr -d ' \n')
+  if [[ $magic != 7f454c46 ]]; then
+    echo "not-an-ELF-file"
+    return 0
+  fi
+  endian=$(od -An -tu1 -j5 -N1 -- "$f" 2>/dev/null | tr -d ' \n')
+  read -r b1 b2 < <(od -An -tu1 -j18 -N2 -- "$f" 2>/dev/null) || true
+  if [[ -z $endian || -z $b1 || -z $b2 ]]; then
+    echo "truncated-ELF-file"
+    return 0
+  fi
+  if [[ $endian == 2 ]]; then
+    machine=$((b1 * 256 + b2)) # big-endian
+  else
+    machine=$((b2 * 256 + b1)) # little-endian (the normal case)
+  fi
+  case $machine in
+    62) echo "x86-64" ;;
+    183) echo "aarch64" ;;
+    40) echo "arm-32bit" ;;
+    3) echo "x86-32bit" ;;
+    *) echo "em:${machine}" ;;
+  esac
+}
+
+required_machine_for_host() {
+  case $(uname -m) in
+    x86_64 | amd64) echo "x86-64" ;;
+    aarch64 | arm64) echo "aarch64" ;;
+    *) echo "unsupported" ;;
+  esac
+}
+
+# Prints "ok <machine>" or "mismatch <machine> <required>"; fails only if the
+# probe binary is missing.
+arch_check() {
+  local probe="${SDK_DIR}/bin/ListCameras_VmbC" machine required
+  [[ -f $probe ]] || return 1
+  machine=$(elf_machine "$probe")
+  required=$(required_machine_for_host)
+  if [[ $required == unsupported ]]; then
+    echo "mismatch ${machine} unsupported-host-$(uname -m)"
+  elif [[ $machine == "$required" ]]; then
+    echo "ok ${machine}"
+  else
+    echo "mismatch ${machine} ${required}"
+  fi
+}
+
+# Fatal SDK validation used by install (and verify's fallback path).
+validate_sdk() {
+  case $SDK_DIR in
+    *'"'* | *$'\n'*) die "SDK path must not contain double quotes or newlines (it is embedded in ${PROFILE_FILE}): ${SDK_DIR}" ;;
+  esac
+  [[ -d $SDK_DIR ]] || die "SDK directory not found: ${SDK_DIR} (set --sdk-dir or VIMBAX_SDK_DIR)."
+  [[ -d ${SDK_DIR}/cti ]] || die "No cti/ directory in ${SDK_DIR}; this does not look like a Vimba X SDK."
+  compgen -G "${SDK_DIR}/cti/*.cti" >/dev/null || die "No *.cti transport layers in ${SDK_DIR}/cti."
+  [[ -f ${SDK_DIR}/bin/ListCameras_VmbC ]] || die "Missing ${SDK_DIR}/bin/ListCameras_VmbC."
+  local result
+  result=$(arch_check)
+  if [[ $result == mismatch* ]]; then
+    local machine required
+    read -r _ machine required <<<"$result"
+    log_error "Architecture mismatch: this host is $(uname -m) (needs ${required} binaries),"
+    log_error "but ${SDK_DIR}/bin/ListCameras_VmbC is '${machine}'."
+    if [[ $machine == aarch64 || $machine == arm-32bit ]]; then
+      log_error "This SDK is the ARM build; download the Linux64 x86_64 build instead."
+    fi
+    exit 1
+  fi
+  log_info "SDK looks good: ${SDK_DIR} ($(compgen -G "${SDK_DIR}/cti/*.cti" | wc -l) transport layer(s), ${result#ok } binaries)"
+}
+
+# install
+cmd_install() {
+  validate_sdk
+  local registered new_cti="${SDK_DIR}/cti"
+  registered=$(registered_cti_path)
+
+  # Idempotency: both files already have exactly the content we would write.
+  if profile_matches && udev_rule_matches; then
+    log_ok "Already registered for ${new_cti}; nothing to do."
+    log_info "(Run 'status' to check your live environment, 'verify' to smoke-test.)"
+    return 0
+  fi
+
+  if [[ $OPT_DRY_RUN -eq 1 ]]; then
+    echo "bootstrap-vimbax-sdk install --dry-run (read-only preview; no sudo, nothing written)"
+  else
+    echo "bootstrap-vimbax-sdk install"
+  fi
+  echo "  SDK            ${SDK_DIR}"
+  echo "  Will write     ${PROFILE_FILE}  (mode 0755, exports GENICAM_GENTL64_PATH)"
+  echo "  Will write     ${UDEV_FILE}  (USB permissions for vendor 1ab2)"
+  echo
+
+  # Conflict: profile script exists with a different registration (or content
+  # we cannot parse). --yes never bypasses this prompt.
+  if [[ -f $PROFILE_FILE && $registered != "$new_cti" ]]; then
+    log_warn "${PROFILE_FILE} already exists with a different registration:"
+    log_warn "  currently registered: ${registered:-(unparsable content)}"
+    log_warn "  would be replaced by: ${new_cti}"
+    if [[ $OPT_DRY_RUN -eq 1 ]]; then
+      log_info "(dry-run) A real install would require interactive confirmation here."
+    else
+      confirm_yes_no "Overwrite the registration?" || die "Install declined; existing registration left untouched."
+    fi
+  fi
+
+  if [[ $OPT_DRY_RUN -eq 1 ]]; then
+    echo "--- ${PROFILE_FILE} ---"
+    profile_content
+    echo "--- ${UDEV_FILE} ---"
+    printf '%s\n' "$UDEV_CONTENT"
+    echo "---"
+    echo "Then: sudo udevadm control --reload-rules (best effort), and the"
+    echo "\$HOME/.local/bin/bootstrap-vimbax-sdk symlink if that path is free."
+    return 0
+  fi
+
+  if [[ $OPT_YES -ne 1 ]]; then
+    confirm_yes_no "Write these two files (requires sudo)?" || die "Install declined."
+  fi
+
+  log_info "Writing the two system files requires elevated privileges; validating sudo now."
+  sudo -v
+  profile_content | sudo tee -- "$PROFILE_FILE" >/dev/null
+  sudo chmod 0755 -- "$PROFILE_FILE"
+  log_ok "Wrote ${PROFILE_FILE}"
+  printf '%s\n' "$UDEV_CONTENT" | sudo tee -- "$UDEV_FILE" >/dev/null
+  log_ok "Wrote ${UDEV_FILE}"
+
+  if command -v udevadm >/dev/null 2>&1; then
+    if sudo udevadm control --reload-rules 2>/dev/null; then
+      log_info "Reloaded udev rules."
+    else
+      log_warn "udevadm reload failed (non-fatal); rules apply after replug/reboot."
+    fi
+  fi
+
+  ensure_local_bin_symlink
+
+  echo
+  log_ok "Vimba X GenTL path registered: ${new_cti}"
+  echo "Next steps (no reboot needed):"
+  echo "  - Log out and back in so ${PROFILE_FILE} applies to new sessions, or"
+  echo "  - for the current shell only:  export GENICAM_GENTL64_PATH=:${new_cti}"
+  echo "  - then run:  bootstrap-vimbax-sdk verify"
+}
+
+ensure_local_bin_symlink() {
+  local link="${HOME}/.local/bin/bootstrap-vimbax-sdk"
+  local target="${PROJECT_DIR}/bootstrap-vimbax-sdk"
+  if [[ -L $link && $(readlink -- "$link") == "$target" ]]; then
+    : # already ours
+  elif [[ -e $link || -L $link ]]; then
+    log_warn "${link} exists and does not point at this tool; leaving it untouched."
+  else
+    mkdir -p -- "${HOME}/.local/bin"
+    ln -s -- "$target" "$link"
+    log_info "Created symlink ${link} -> ${target}"
+  fi
+  case ":${PATH}:" in
+    *":${HOME}/.local/bin:"*) ;;
+    *) log_warn "\$HOME/.local/bin is not on PATH; add it yourself if you want the 'bootstrap-vimbax-sdk' command (this tool never edits shell startup files)." ;;
+  esac
+}
+
+# uninstall
+cmd_uninstall() {
+  local f present=0
+  echo "bootstrap-vimbax-sdk uninstall — removes exactly these two files:"
+  for f in "$PROFILE_FILE" "$UDEV_FILE"; do
+    if [[ -f $f ]]; then
+      echo "  ${f}  (present, will be removed)"
+      present=1
+    else
+      echo "  ${f}  (not present)"
+    fi
+  done
+  echo "It never touches the SDK directory itself."
+  if [[ -f $UDEV_FILE ]]; then
+    log_warn "The udev rule ${UDEV_FILE} will be removed too:"
+    log_warn "Allied Vision USB cameras will lose their permissions until you reinstall."
+  fi
+  if [[ $present -eq 0 ]]; then
+    log_ok "Nothing is registered; nothing to do."
+    return 0
+  fi
+  if [[ $OPT_DRY_RUN -eq 1 ]]; then
+    echo
+    echo "uninstall --dry-run (read-only preview; no sudo, nothing removed)"
+    return 0
+  fi
+  if [[ $OPT_YES -ne 1 ]]; then
+    confirm_yes_no "Remove the file(s) marked present (requires sudo)?" || die "Uninstall declined."
+  fi
+  log_info "Removing the system files requires elevated privileges; validating sudo now."
+  sudo -v
+  for f in "$PROFILE_FILE" "$UDEV_FILE"; do
+    if [[ -f $f ]]; then
+      sudo rm -- "$f"
+      log_ok "Removed ${f}"
+    else
+      log_info "${f} was not present."
+    fi
+  done
+  echo "Open shells may still carry GENICAM_GENTL64_PATH; it clears on next login."
+}
+
+# status — read-only, no sudo, always exits 0.
+cmd_status() {
+  local registered live result machine required
+  registered=$(registered_cti_path)
+  echo "bootstrap-vimbax-sdk status (read-only)"
+  echo
+  echo "Profile script  ${PROFILE_FILE}"
+  if [[ -f $PROFILE_FILE ]]; then
+    if [[ ! -r $PROFILE_FILE ]]; then
+      echo "  present but not readable by this user"
+    elif [[ -n $registered ]]; then
+      echo "  present; registers: ${registered}"
+      [[ -d $registered ]] && echo "  registered path exists on disk: yes" \
+        || echo "  registered path exists on disk: NO (dangling registration)"
+      [[ $registered == "${SDK_DIR}/cti" ]] && echo "  matches --sdk-dir (${SDK_DIR}): yes" \
+        || echo "  matches --sdk-dir (${SDK_DIR}): NO"
+    else
+      echo "  present but could not parse a GENICAM_GENTL64_PATH entry from it"
+    fi
+  else
+    echo "  absent — SDK is not registered (run 'install')"
+  fi
+  echo
+  echo "Udev rule       ${UDEV_FILE}"
+  if [[ -f $UDEV_FILE ]]; then
+    udev_rule_matches && echo "  present (expected content)" || echo "  present but content differs from expected"
+  else
+    echo "  absent — USB cameras have no permission rule"
+  fi
+  echo
+  echo "Live environment"
+  live=${GENICAM_GENTL64_PATH-}
+  echo "  GENICAM_GENTL64_PATH = ${live:-(unset)}"
+  if [[ -n $registered && ":${live}:" == *":${registered}:"* ]]; then
+    echo "  includes the registered path: yes"
+  elif [[ -n $registered || -n $live ]]; then
+    echo "  includes the registered path: NO — the live value does not match the"
+    echo "  registration. Log out and back in to apply (no reboot needed)."
+  else
+    echo "  nothing registered and nothing in the environment (consistent)"
+  fi
+  # Flag stale/foreign entries (e.g. a shell that predates a re-registration).
+  local entry stale=() parts=()
+  IFS=: read -r -a parts <<<"$live"
+  for entry in "${parts[@]}"; do
+    if [[ -n $entry && $entry != "$registered" ]]; then
+      stale+=("$entry")
+    fi
+  done
+  if ((${#stale[@]} > 0)); then
+    echo "  entries other than the registered path (stale until you log out/in):"
+    printf '    %s\n' "${stale[@]}"
+  fi
+  echo
+  echo "SDK directory   ${SDK_DIR}"
+  if [[ -d $SDK_DIR ]]; then
+    if result=$(arch_check); then
+      case $result in
+        ok*) echo "  exists; architecture matches host $(uname -m) (${result#ok })" ;;
+        mismatch*)
+          read -r _ machine required <<<"$result"
+          echo "  exists but WRONG ARCHITECTURE: binaries are '${machine}', host needs '${required}'"
+          ;;
+      esac
+    else
+      echo "  exists but bin/ListCameras_VmbC is missing (incomplete SDK?)"
+    fi
+  else
+    echo "  does not exist"
+  fi
+  # Informational only; self-silencing on machines without a legacy install.
+  if [[ -d /opt/vimbax ]]; then
+    echo
+    echo "Note: legacy /opt/vimbax still exists on disk (informational; this tool never touches it)."
+  fi
+}
+
+# verify — smoke-test the transport layers via the camera simulator.
+cmd_verify() {
+  local registered cti bin output rc tls cams
+  registered=$(registered_cti_path)
+  if [[ -n $registered ]]; then
+    cti=$registered
+    bin="${registered%/cti}/bin/ListCameras_VmbC" # the registered SDK's own binary
+    [[ -x $bin ]] || bin="${SDK_DIR}/bin/ListCameras_VmbC"
+  else
+    log_info "Not registered (no usable ${PROFILE_FILE}); falling back to --sdk-dir."
+    validate_sdk
+    cti="${SDK_DIR}/cti"
+    bin="${SDK_DIR}/bin/ListCameras_VmbC"
+  fi
+  if [[ $OPT_DRY_RUN -eq 1 ]]; then
+    echo "verify --dry-run — would run:"
+    echo "  GENICAM_GENTL64_PATH=:${cti} timeout 30 ${bin}"
+    echo "and require exit 0, >=1 transport layer, >=1 camera (simulator counts)."
+    return 0
+  fi
+  [[ -d $cti ]] || die "cti directory not found: ${cti}"
+  [[ -x $bin ]] || die "Not found or not executable: ${bin}"
+  log_info "Running: GENICAM_GENTL64_PATH=:${cti} timeout 30 ${bin}"
+  rc=0
+  output=$(GENICAM_GENTL64_PATH=":${cti}" timeout 30 "$bin" 2>&1) || rc=$?
+  tls=$(sed -n 's/^TransportLayers found: *\([0-9]*\).*/\1/p' <<<"$output" | head -n 1)
+  cams=$(sed -n 's/^Cameras found: *\([0-9]*\).*/\1/p' <<<"$output" | head -n 1)
+  if [[ $rc -eq 0 && ${tls:-0} -ge 1 && ${cams:-0} -ge 1 ]]; then
+    log_ok "verify PASSED: ${tls} transport layer(s), ${cams} camera(s) via ${cti}"
+  else
+    log_error "verify FAILED (exit ${rc}, transport layers: ${tls:-none reported}, cameras: ${cams:-none reported})"
+    printf '%s\n' "--- ${bin} output ---" "$output" "---" >&2
+    exit 1
+  fi
+}
+
+main() {
+  parse_args "$@"
+  case $COMMAND in
+    help) usage ;;
+    status) cmd_status ;;
+    install) cmd_install ;;
+    uninstall) cmd_uninstall ;;
+    verify) cmd_verify ;;
+    *) die "Unknown command '${COMMAND}'." ;;
+  esac
+}
+
+main "$@"
